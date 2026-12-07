@@ -1,7 +1,7 @@
 {
-  "trained_at": "2026-12-07T12:06:33+00:00",
+  "trained_at": "2026-12-07T12:09:30+00:00",
   "sklearn_version": "1.9.1",
-  "python_version": "3.13.5",
+  "python_version": "3.12.16",
   "features": [
     "sensor_consistency",
     "log_handshake_ms",
