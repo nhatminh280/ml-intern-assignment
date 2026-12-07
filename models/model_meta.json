@@ -1,7 +1,7 @@
 {
-  "trained_at": "2026-12-07T09:58:13+00:00",
+  "trained_at": "2026-12-07T12:06:33+00:00",
   "sklearn_version": "1.9.1",
-  "python_version": "3.12.3",
+  "python_version": "3.13.5",
   "features": [
     "sensor_consistency",
     "log_handshake_ms",
@@ -9,41 +9,130 @@
     "n_sensors",
     "n_perm",
     "mean_var",
-    "min_var"
+    "min_var",
+    "sensor_consistency__rel",
+    "handshake_ms__rel",
+    "retry_count__rel",
+    "mean_var__rel",
+    "n_perm__rel",
+    "n_sensors__rel",
+    "acc_sensor_consistency",
+    "acc_log_handshake_ms"
   ],
-  "standardized_coefficients": {
-    "sensor_consistency": -1.3672,
-    "log_handshake_ms": 1.707,
-    "retry_count": 1.0943,
-    "n_sensors": -0.4694,
-    "n_perm": 0.5384,
-    "mean_var": -1.1302,
-    "min_var": -0.1434
-  },
+  "state_fields": [
+    "handshake_ms",
+    "log_handshake_ms",
+    "mean_var",
+    "n_perm",
+    "n_sensors",
+    "retry_count",
+    "sensor_consistency"
+  ],
+  "min_history": 5,
   "n_train": 15368,
   "positive_rate": 0.0420353982300885,
+  "standardized_coefficients": {
+    "pooled": {
+      "sensor_consistency": -0.729,
+      "log_handshake_ms": 1.522,
+      "retry_count": 1.968,
+      "n_sensors": -0.721,
+      "n_perm": 0.998,
+      "mean_var": -1.927,
+      "min_var": -0.192,
+      "sensor_consistency__rel": -0.698,
+      "handshake_ms__rel": -0.149,
+      "retry_count__rel": -1.08,
+      "mean_var__rel": 0.898,
+      "n_perm__rel": -0.58,
+      "n_sensors__rel": 0.188
+    },
+    "normal": {
+      "sensor_consistency": -0.062,
+      "log_handshake_ms": 0.319,
+      "retry_count": 0.486,
+      "n_sensors": -0.262,
+      "n_perm": 0.332,
+      "mean_var": -1.187,
+      "min_var": 0.034,
+      "sensor_consistency__rel": -1.08,
+      "handshake_ms__rel": 0.315,
+      "retry_count__rel": 0.328,
+      "mean_var__rel": 0.061,
+      "n_perm__rel": 0.177,
+      "n_sensors__rel": -0.156
+    }
+  },
   "cv": {
-    "scheme": "StratifiedGroupKFold(5) by account_id, seeds=[0, 1, 2, 3, 4]",
-    "mean": {
+    "scheme": "StratifiedGroupKFold(5) by account_id, seeds=[0, 1, 2, 3, 4]; metrics on normal accounts unless suffixed _all",
+    "routed_mean": {
+      "AP_all": 0.9535896623371414,
+      "AUC_all": 0.9917289387673216,
+      "AUC_normal": 0.9232162493919368,
+      "AP_normal": 0.16805994024268142,
+      "prec@recall30_normal": 0.20871861119981422,
+      "recall@2%_normal": 0.5746031746031746
+    },
+    "routed_std_over_seeds": {
+      "AP_all": 0.0009322025282497578,
+      "AUC_all": 0.00019897373229491708,
+      "AUC_normal": 0.002025519157852632,
+      "AP_normal": 0.006613005958729376,
+      "prec@recall30_normal": 0.02441869381092559,
+      "recall@2%_normal": 0.013280317881493269
+    },
+    "v1_baseline_mean": {
       "AP_all": 0.9157175749672563,
       "AUC_all": 0.9878624816674609,
       "AUC_normal": 0.8977529027218469,
       "AP_normal": 0.1207852918825725,
+      "prec@recall30_normal": 0.081738847243063,
       "recall@2%_normal": 0.3333333333333333
     },
-    "std_over_seeds": {
+    "v1_baseline_std_over_seeds": {
       "AP_all": 0.0028666404808102308,
       "AUC_all": 0.00015090290961683066,
       "AUC_normal": 0.0008486095004667112,
       "AP_normal": 0.006239133616972209,
+      "prec@recall30_normal": 0.006622254797017651,
       "recall@2%_normal": 0.015873015873015872
     }
   },
-  "threshold": {
-    "value": 0.3945809890564281,
-    "rule": "max F1 on out-of-fold scores",
-    "oof_precision": 0.8586956521739131,
-    "oof_recall": 0.8560371517027864,
-    "oof_alert_rate": 0.041905257678292555
+  "thresholds": {
+    "normal": {
+      "value": 0.11897477674260416,
+      "rule": "max F1 on out-of-fold scores of this model's routes",
+      "oof_precision": 0.26717557251908397,
+      "oof_recall": 0.3620689655172414
+    },
+    "pooled": {
+      "value": 0.4321169240951485,
+      "rule": "max F1 on out-of-fold scores of this model's routes",
+      "oof_precision": 0.9397034596375617,
+      "oof_recall": 0.9700680272108844
+    }
+  },
+  "per_route_at_threshold": {
+    "normal": {
+      "share_of_sessions": 0.9041254554919312,
+      "positive_rate": 0.0041742835346105685,
+      "alert_rate": 0.005656873893455011,
+      "precision": 0.26717557251908397,
+      "recall": 0.3620689655172414
+    },
+    "bad_profile": {
+      "share_of_sessions": 0.04843831337844873,
+      "positive_rate": 0.7442235357334767,
+      "alert_rate": 0.7667920472864052,
+      "precision": 0.9519971969166082,
+      "recall": 0.9808664259927797
+    },
+    "cold_start": {
+      "share_of_sessions": 0.04743623112961999,
+      "positive_rate": 0.04663923182441701,
+      "alert_rate": 0.049657064471879286,
+      "precision": 0.7458563535911602,
+      "recall": 0.7941176470588235
+    }
   }
 }

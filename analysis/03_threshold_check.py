@@ -1,40 +1,42 @@
-"""How does the frozen alert threshold behave on normal vs bad accounts (out-of-fold)?
-PYTHONPATH=src python analysis/03_threshold_check.py"""
+"""How do the frozen per-route alert thresholds behave on normal vs bad accounts (out-of-fold)?
+PYTHONPATH=src python analysis/03_threshold_check.py   (stacked over the 5 CV seeds)"""
+import warnings
+
 import numpy as np
 import pandas as pd
 
 from gcapp_risk import train
 
+warnings.filterwarnings("ignore")
 df, y, groups = train.load_train()
-_, _, oof = train.cross_validate(df, y, groups)
-thr = train.pick_threshold(y, oof)["value"]
-bad = pd.Series(y).groupby(groups).transform("mean").to_numpy() > 0.5
+X = train.featurize_train(df)
+_, _, oofs = train.cross_validate(X, y, groups)
+thr, _ = train.route_thresholds(y, oofs)
+bad = train.account_is_bad(y, groups)
+route = np.concatenate([r for r, _ in oofs])
+score = np.concatenate([s for _, s in oofs])
+yy, bb, gg = np.tile(y, len(oofs)), np.tile(bad, len(oofs)), np.tile(groups, len(oofs))
+flag = score >= np.where(route == "normal", thr["normal"]["value"], thr["pooled"]["value"])
 
 
-def report(name, mask, t):
-    yy, pp = y[mask], oof[mask]
-    flag = pp >= t
-    tp = int((flag & (yy == 1)).sum())
-    prec = tp / flag.sum() if flag.sum() else float("nan")
-    print(f"{name:<22} thr={t:.3f} rows={mask.sum():>6} pos={yy.sum():>4} flagged={flag.sum():>5} "
-          f"({flag.mean():.1%}) TP={tp:>4} precision={prec:.2f} recall={tp / yy.sum():.2f}")
+def report(name, m):
+    tp = int((flag[m] & (yy[m] == 1)).sum())
+    n = int(flag[m].sum())
+    print(f"{name:<24} rows/seed={m.sum() // len(oofs):>6} pos/seed={yy[m].sum() // len(oofs):>4} "
+          f"flagged/seed={n / len(oofs):>7.1f} precision={tp / max(n, 1):.2f} recall={tp / max(yy[m].sum(), 1):.2f}")
 
 
-print("== frozen threshold (max F1 over ALL out-of-fold scores)")
-report("all accounts", np.ones(len(y), bool), thr)
-report("bad accounts (6)", bad, thr)
-report("normal accounts (134)", ~bad, thr)
-
-print("\n== normal accounts only: what each alert budget buys")
-yn, pn = y[~bad], oof[~bad]
+print("thresholds:", {k: round(v["value"], 4) for k, v in thr.items()})
+report("all accounts", np.ones(len(yy), bool))
+report("bad accounts (6)", bb)
+report("normal accounts (134)", ~bb)
+print("\n== normal accounts: what each alert budget buys (rank-based, ignores thresholds)")
 for frac in (0.005, 0.01, 0.02, 0.05):
-    t = np.quantile(pn, 1 - frac)
-    report(f"top {frac:.1%} of normal", ~bad, t)
-
-print("\n== per-account: who gets flagged at the frozen threshold?")
-acct = pd.DataFrame({"acct": groups, "y": y, "flag": oof >= thr, "bad": bad})
-a = acct.groupby("acct").agg(n=("y", "size"), pos=("y", "sum"), flagged=("flag", "sum"), bad=("bad", "first"))
-print("bad accounts:\n", a[a.bad].sort_values("pos", ascending=False).to_string())
+    t = np.quantile(score[~bb], 1 - frac)
+    m = ~bb & (score >= t)
+    print(f"top {frac:.1%}: precision={yy[m].mean():.2f} recall={yy[m].sum() / yy[~bb].sum():.2f}")
+a = pd.DataFrame({"acct": gg, "y": yy, "flag": flag, "bad": bb, "route": route}).groupby("acct").agg(
+    n=("y", "size"), pos=("y", "sum"), flagged=("flag", "sum"), bad=("bad", "first"))
 n = a[~a.bad]
-print(f"normal accounts: {len(n)}; with >=1 flag: {(n.flagged > 0).sum()}; with >=1 positive: {(n.pos > 0).sum()}; "
-      f"flags concentrated in top-5 accounts: {n.flagged.nlargest(5).sum()} of {n.flagged.sum()}")
+print(f"\nnormal accounts: {len(n)}; with >=1 flag: {(n.flagged > 0).sum()}; with >=1 positive: {(n.pos > 0).sum()}; "
+      f"flags in the top-5 accounts: {n.flagged.nlargest(5).sum()} of {n.flagged.sum()}")

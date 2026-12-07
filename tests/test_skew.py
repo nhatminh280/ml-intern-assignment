@@ -40,8 +40,9 @@ def test_build_features_has_stable_columns_even_if_everything_is_bad():
 def test_record_issues_flags_the_known_stream_defects():
     good = {c: "1" for c in features.NUMERIC_COLS} | {
         "event_ts": "2026-10-04T05:24:22.173758Z", "sensor_payload": '{"gyro":{"mean":1,"var":2,"n":3}}',
-        "granted_permissions": "sms", "client_ua": "gcapp-5.9.5-STABLE os_a"}
+        "granted_permissions": "sms", "client_ua": "gcapp-5.9.5-STABLE os_a", "account_id": "acct_1"}
     assert features.record_issues(good) == []
+    assert features.record_issues({**good, "account_id": "  "}) == ["account_id"]
     assert features.record_issues({**good, "event_ts": ""}) == ["event_ts"]
     assert features.record_issues({**good, "sensor_payload": '{"gyro":{"mean":1,"v'}) == ["sensor_payload"]
     assert features.record_issues({**good, "handshake_ms": "N/A"}) == ["handshake_ms"]
