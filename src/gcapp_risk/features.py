@@ -22,6 +22,8 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 
+from .account_state import AccountState
+
 NUMERIC_COLS = [
     "handshake_ms", "retry_count", "sensor_consistency", "session_duration_s",
     "scan_duration_ms", "visible_network_count", "battery_level", "storage_free_ratio",
@@ -38,11 +40,23 @@ MODEL_FEATURES = [
     "n_sensors", "n_perm", "mean_var", "min_var",
 ]
 
+# Account-relative features (v2): x minus the mean of the account's PREVIOUS sessions. A session is
+# suspicious when it deviates from its own account's habit, and each account has its own level.
+# Handshake is relative on the raw value and profiled on its log, as in analysis/04_account_baseline.py.
+MIN_HISTORY = 5  # prior observations needed before an account has a baseline
+REL_BASES = ["sensor_consistency", "handshake_ms", "retry_count", "mean_var", "n_perm", "n_sensors"]
+REL_FEATURES = [f"{c}__rel" for c in REL_BASES]
+# Label-free account profile read by the router: running means of consistency and log handshake.
+PROFILE_FEATURES = ["acc_sensor_consistency", "acc_log_handshake_ms"]
+STATE_FIELDS = sorted({*REL_BASES, "log_handshake_ms"})
+ALL_FEATURES = MODEL_FEATURES + REL_FEATURES + PROFILE_FEATURES
+
 # Raw fields the model actually consumes. A malformed value in one of these means the score was
 # computed from an imputed feature => the pipeline marks the record `degraded`. Malformed fields
 # outside this list (event_ts, client_ua, unused numerics) are still reported in `issues` only.
 MODEL_INPUT_FIELDS = [
     "handshake_ms", "retry_count", "sensor_consistency", "sensor_payload", "granted_permissions",
+    "account_id",
 ]
 
 TS_COLS = ["hour", "day_of_week", "hour_sin", "hour_cos"]
@@ -145,6 +159,27 @@ def model_matrix(df: pd.DataFrame) -> pd.DataFrame:
     return build_features(df)[MODEL_FEATURES]
 
 
+def new_state() -> AccountState:
+    return AccountState(STATE_FIELDS, MIN_HISTORY)
+
+
+def featurize(df: pd.DataFrame, state: AccountState) -> pd.DataFrame:
+    """Raw rows IN ARRIVAL ORDER -> ALL_FEATURES. Advances `state`, so call it once per row.
+
+    Relative features are 0 ("no deviation") when the account has no baseline yet or the field is
+    missing; profile features are NaN then, which the router treats as cold start.
+    """
+    base = build_features(df)
+    ids = df["account_id"] if "account_id" in df else [None] * len(df)
+    past = state.observe(ids, base)
+    out = base[MODEL_FEATURES].copy()
+    for c in REL_BASES:
+        out[f"{c}__rel"] = (base[c] - past[c]).fillna(0.0)
+    out["acc_sensor_consistency"] = past["sensor_consistency"]
+    out["acc_log_handshake_ms"] = past["log_handshake_ms"]
+    return out[ALL_FEATURES]
+
+
 def record_issues(row: Mapping) -> list[str]:
     """Names of fields in ONE raw record that are present but unusable.
 
@@ -158,6 +193,9 @@ def record_issues(row: Mapping) -> list[str]:
             fn(row.get(name))
         except ValueError:
             issues.append(name)
+    acct = row.get("account_id")
+    if not isinstance(acct, str) or not acct.strip():
+        issues.append("account_id")  # scored, but without an account baseline
     for c in NUMERIC_COLS:
         v = row.get(c)
         if not _is_blank(v) and pd.isna(pd.to_numeric(v, errors="coerce")):

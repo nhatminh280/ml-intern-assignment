@@ -22,26 +22,34 @@ from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
-from . import config, features
+from . import config, features, scoring
 
 SEEDS = [0, 1, 2, 3, 4]
 ALERT_FRACTION = 0.02  # "recall@2%" reporting convention
 
 
 def load_train() -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-    # Read as strings so training goes through the exact same coercion path as the stream reader.
+    """Rows in EVENT-TIME order (the file is shuffled), as strings like the stream reader produces."""
     df = pd.read_csv(config.TRAIN_CSV, dtype=str, keep_default_na=False)
+    ts = pd.to_datetime(df["event_ts"], utc=True, format="ISO8601")  # train timestamps are all valid
+    df = df.loc[ts.sort_values(kind="stable").index].reset_index(drop=True)
     y = df.pop("label").astype(int).to_numpy()
     return df, y, df["account_id"].to_numpy()
 
 
-def make_model() -> Pipeline:
-    return Pipeline([
-        ("features", FunctionTransformer(features.model_matrix)),
-        ("impute", SimpleImputer(strategy="median")),
-        ("scale", StandardScaler()),
-        ("clf", LogisticRegression(max_iter=1000)),
-    ])
+def featurize_train(df: pd.DataFrame) -> pd.DataFrame:
+    """One replay through a fresh AccountState: the same code path the pipeline runs on the stream."""
+    return features.featurize(df, features.new_state())
+
+
+def account_is_bad(y: np.ndarray, groups: np.ndarray) -> np.ndarray:
+    """Train-time rule: an account is 'bad' when most of its sessions are positive (6 of 140 here)."""
+    return pd.Series(y).groupby(groups).transform("mean").to_numpy() > 0.5
+
+
+def prec_at_recall(y: np.ndarray, p: np.ndarray, recall: float = 0.3) -> float:
+    prec, rec, _ = precision_recall_curve(y, p)
+    return float(prec[rec >= recall].max())
 
 
 def metrics(y: np.ndarray, p: np.ndarray, normal: np.ndarray) -> dict:
@@ -49,22 +57,32 @@ def metrics(y: np.ndarray, p: np.ndarray, normal: np.ndarray) -> dict:
     top = pn >= np.quantile(pn, 1 - ALERT_FRACTION)
     return {"AP_all": average_precision_score(y, p), "AUC_all": roc_auc_score(y, p),
             "AUC_normal": roc_auc_score(yn, pn), "AP_normal": average_precision_score(yn, pn),
+            "prec@recall30_normal": prec_at_recall(yn, pn),
             "recall@2%_normal": float(yn[top].sum() / yn.sum())}
 
 
-def cross_validate(df: pd.DataFrame, y: np.ndarray, groups: np.ndarray):
-    acct_rate = pd.Series(y).groupby(groups).transform("mean").to_numpy()
-    normal = acct_rate <= 0.5  # evaluation-only subgroup; labels are never a model input
-    runs, oofs = [], []
+def cross_validate(X: pd.DataFrame, y: np.ndarray, groups: np.ndarray, fit_kwargs: dict | None = None):
+    """Repeated grouped CV of the routed model, plus the v1 baseline (pooled LR on the 7 plain features).
+
+    Account-relative features are causal and label-free, so computing them once on the whole train
+    set does not leak labels across folds. 'Which accounts are bad' IS a label rule, so it is
+    recomputed from the training fold only.
+    """
+    normal = ~account_is_bad(y, groups)  # evaluation-only subgroup
+    runs, base_runs, oofs = [], [], []
     for seed in SEEDS:
-        oof = np.zeros(len(y))
-        for a, b in StratifiedGroupKFold(5, shuffle=True, random_state=seed).split(df, y, groups):
-            m = make_model().fit(df.iloc[a], y[a])
-            oof[b] = m.predict_proba(df.iloc[b])[:, 1]
-        runs.append(metrics(y, oof, normal))
-        oofs.append(oof)
-    r = pd.DataFrame(runs)
-    return r.mean().to_dict(), r.std().to_dict(), np.mean(oofs, axis=0)
+        route = np.empty(len(y), dtype=object)
+        score, base = np.zeros(len(y)), np.zeros(len(y))
+        for a, b in StratifiedGroupKFold(5, shuffle=True, random_state=seed).split(X, y, groups):
+            bad_a = account_is_bad(y[a], groups[a])
+            m = scoring.fit(X.iloc[a], y[a], bad_a, **(fit_kwargs or {}))
+            route[b], score[b] = m.predict(X.iloc[b])
+            base[b] = scoring._lr().fit(X.iloc[a][features.MODEL_FEATURES], y[a]).predict_proba(
+                X.iloc[b][features.MODEL_FEATURES])[:, 1]
+        runs.append(metrics(y, score, normal))
+        base_runs.append(metrics(y, base, normal))
+        oofs.append((route, score))
+    return pd.DataFrame(runs), pd.DataFrame(base_runs), oofs
 
 
 def pick_threshold(y: np.ndarray, oof: np.ndarray) -> dict:
