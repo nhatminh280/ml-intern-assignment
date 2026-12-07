@@ -1,0 +1,49 @@
+{
+  "trained_at": "2026-12-07T09:58:13+00:00",
+  "sklearn_version": "1.9.1",
+  "python_version": "3.12.3",
+  "features": [
+    "sensor_consistency",
+    "log_handshake_ms",
+    "retry_count",
+    "n_sensors",
+    "n_perm",
+    "mean_var",
+    "min_var"
+  ],
+  "standardized_coefficients": {
+    "sensor_consistency": -1.3672,
+    "log_handshake_ms": 1.707,
+    "retry_count": 1.0943,
+    "n_sensors": -0.4694,
+    "n_perm": 0.5384,
+    "mean_var": -1.1302,
+    "min_var": -0.1434
+  },
+  "n_train": 15368,
+  "positive_rate": 0.0420353982300885,
+  "cv": {
+    "scheme": "StratifiedGroupKFold(5) by account_id, seeds=[0, 1, 2, 3, 4]",
+    "mean": {
+      "AP_all": 0.9157175749672563,
+      "AUC_all": 0.9878624816674609,
+      "AUC_normal": 0.8977529027218469,
+      "AP_normal": 0.1207852918825725,
+      "recall@2%_normal": 0.3333333333333333
+    },
+    "std_over_seeds": {
+      "AP_all": 0.0028666404808102308,
+      "AUC_all": 0.00015090290961683066,
+      "AUC_normal": 0.0008486095004667112,
+      "AP_normal": 0.006239133616972209,
+      "recall@2%_normal": 0.015873015873015872
+    }
+  },
+  "threshold": {
+    "value": 0.3945809890564281,
+    "rule": "max F1 on out-of-fold scores",
+    "oof_precision": 0.8586956521739131,
+    "oof_recall": 0.8560371517027864,
+    "oof_alert_rate": 0.041905257678292555
+  }
+}
