@@ -20,3 +20,6 @@ DEAD_LETTER_OUT = _path("GCAPP_DEAD_LETTER_OUT", "outputs/dead_letter.jsonl")
 REPLAY_RATE = float(os.environ.get("GCAPP_REPLAY_RATE", "0"))
 # Bounded queue between producer and scorer (backpressure when the scorer falls behind).
 QUEUE_SIZE = int(os.environ.get("GCAPP_QUEUE_SIZE", "1000"))
+# Micro-batching: score up to BATCH_SIZE records, waiting at most BATCH_WAIT_S for the batch to fill.
+BATCH_SIZE = int(os.environ.get("GCAPP_BATCH_SIZE", "64"))
+BATCH_WAIT_S = float(os.environ.get("GCAPP_BATCH_WAIT_S", "0.05"))

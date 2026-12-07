@@ -38,6 +38,13 @@ MODEL_FEATURES = [
     "n_sensors", "n_perm", "mean_var", "min_var",
 ]
 
+# Raw fields the model actually consumes. A malformed value in one of these means the score was
+# computed from an imputed feature => the pipeline marks the record `degraded`. Malformed fields
+# outside this list (event_ts, client_ua, unused numerics) are still reported in `issues` only.
+MODEL_INPUT_FIELDS = [
+    "handshake_ms", "retry_count", "sensor_consistency", "sensor_payload", "granted_permissions",
+]
+
 TS_COLS = ["hour", "day_of_week", "hour_sin", "hour_cos"]
 PAYLOAD_COLS = ["n_sensors", "mean_var", "min_var"]
 PERM_COLS = ["n_perm"]
