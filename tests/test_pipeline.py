@@ -34,6 +34,7 @@ def test_real_stream_end_to_end(tmp_path):
     assert summary["dead_lettered"] == 0 and _jsonl(tmp_path / "dead.jsonl") == []
     assert summary["degraded"] == expected_degraded == 6  # 8 defective records, 2 are event_ts only
     assert all(math.isfinite(s["risk_score"]) and 0 <= s["risk_score"] <= 1 for s in scored)
+    assert {s["route"] for s in scored} == {"cold_start", "normal", "bad_profile"}
     ts_only = [s for s in scored if s["issues"] == ["event_ts"]]
     assert len(ts_only) == 2 and not any(s["degraded"] for s in ts_only)
 
@@ -76,15 +77,16 @@ def test_poison_record_only_costs_one_record(tmp_path, real_rows, monkeypatch):
     sid = header.index("session_id")
     rows = [list(r) for r in rows]
     rows[1][sid] = "x_poison"
+    rows[1][header.index("retry_count")] = "12345"  # marker visible in the featurized matrix
     path = tmp_path / "in.csv"
     _write_csv(path, rows, header)
 
     real_predict = pipeline._predict
 
-    def flaky(model, batch):
-        if any(r["session_id"] == "x_poison" for r in batch):
+    def flaky(model, X):
+        if (X["retry_count"] == 12345).any():
             raise RuntimeError("boom")
-        return real_predict(model, batch)
+        return real_predict(model, X)
 
     monkeypatch.setattr(pipeline, "_predict", flaky)
     _run(tmp_path, stream=path, batch_size=64, batch_wait_s=0.2)  # all 4 rows land in ONE batch
@@ -93,6 +95,49 @@ def test_poison_record_only_costs_one_record(tmp_path, real_rows, monkeypatch):
 
     assert scored == [rows[0][sid], rows[2][sid], rows[3][sid]]
     assert len(dead) == 1 and dead[0]["reason"].startswith("scoring_error: RuntimeError")
+
+
+def test_retry_after_batch_failure_does_not_double_count_account_state(tmp_path, monkeypatch):
+    """Same account, 12 rows. Scores of all rows but the poisoned one must equal an undisturbed run."""
+    with open(config.STREAM_CSV, newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        acct = header.index("account_id")
+        all_rows = list(reader)
+    busiest = max({r[acct] for r in all_rows}, key=lambda a: sum(r[acct] == a for r in all_rows))
+    rows = [r for r in all_rows if r[acct] == busiest][:12]
+    assert len(rows) == 12
+    sid, rc = header.index("session_id"), header.index("retry_count")
+    rows[8][rc] = "12345"
+    path = tmp_path / "in.csv"
+    _write_csv(path, rows, header)
+
+    _run(tmp_path, stream=path, batch_size=64, batch_wait_s=0.2)
+    clean = {s["session_id"]: s["risk_score"] for s in _jsonl(tmp_path / "scored.jsonl")}
+
+    real_predict = pipeline._predict
+
+    def flaky(model, X):
+        if (X["retry_count"] == 12345).any() and len(X) > 1:
+            raise RuntimeError("boom")  # whole batch fails, per-record retry succeeds
+        return real_predict(model, X)
+
+    monkeypatch.setattr(pipeline, "_predict", flaky)
+    _run(tmp_path, stream=path, batch_size=64, batch_wait_s=0.2)
+    retried = {s["session_id"]: s["risk_score"] for s in _jsonl(tmp_path / "scored.jsonl")}
+    assert len(clean) == 12 and retried == clean
+
+
+def test_blank_account_id_is_scored_cold_start_and_degraded(tmp_path, real_rows):
+    header, rows = real_rows
+    rows = [list(r) for r in rows[:2]]
+    rows[0][header.index("account_id")] = "  "
+    path = tmp_path / "in.csv"
+    _write_csv(path, rows, header)
+    summary = _run(tmp_path, stream=path)
+    first = _jsonl(tmp_path / "scored.jsonl")[0]
+    assert summary["scored"] == 2 and summary["dead_lettered"] == 0
+    assert first["route"] == "cold_start" and first["degraded"] and first["issues"] == ["account_id"]
 
 
 def test_missing_model_refuses_to_start(tmp_path):

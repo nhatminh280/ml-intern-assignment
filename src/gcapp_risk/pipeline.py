@@ -4,6 +4,10 @@
                                                                     |--> outputs/scored.jsonl
                                                                     '--> outputs/dead_letter.jsonl
 
+The scorer keeps one AccountState (running per-account means, in memory). Each micro-batch is
+featurized once, in arrival order, so a record sees the sessions before it and never itself; the
+routed model then picks the pooled or the normal-account model per record (see scoring.py).
+
 Failure policy
   * Unusable field in a record (e.g. handshake_ms="N/A", truncated payload): the record is still
     scored from imputed features and flagged `degraded` with the offending fields in `issues`.
@@ -12,6 +16,10 @@ Failure policy
     scoring exception, non-finite score): written to the dead-letter file with a reason; the
     stream continues.
   * A batch that fails to score is retried record by record, so one poison record costs one record.
+    The account state is advanced exactly once per record (featurize happens before, not inside, the
+    retry), so a retry never double-counts a session.
+  * Blank account_id: scored by the pooled model without an account baseline, listed in `issues`,
+    `degraded`.
   * Model missing / corrupt / out of sync with the code: refuse to start (exit code 2).
   * Slow scorer: the queue is bounded, so the producer blocks (no drops, no unbounded memory).
 Re-running overwrites the output files.
@@ -39,7 +47,7 @@ log = logging.getLogger("gcapp_risk.pipeline")
 
 _SENTINEL = object()
 _EXTRA = "__extra__"  # DictReader key for fields beyond the header
-REQUIRED_COLUMNS = ["session_id", "event_ts", "sensor_payload", "granted_permissions", "client_ua",
+REQUIRED_COLUMNS = ["session_id", "account_id", "event_ts", "sensor_payload", "granted_permissions", "client_ua",
                     *features.NUMERIC_COLS]
 LOG_EVERY = 1000
 
@@ -55,7 +63,7 @@ class SchemaError(RuntimeError):
 # ------------------------------------------------------------------ model loading
 def _smoke_row() -> dict:
     row = {c: "1" for c in features.NUMERIC_COLS}
-    row.update(event_ts="2026-10-04T05:24:22Z", sensor_payload='{"gyro":{"mean":0,"var":1,"n":30}}',
+    row.update(account_id="smoke_acct", event_ts="2026-10-04T05:24:22Z", sensor_payload='{"gyro":{"mean":0,"var":1,"n":30}}',
                granted_permissions="sms;camera", client_ua="gcapp-5.9.5-STABLE os_a", session_id="smoke")
     return row
 
@@ -67,23 +75,32 @@ def load_model(path: Path):
     try:
         art = joblib.load(path)
         model, meta = art["model"], art["meta"]
-        threshold = float(meta["threshold"]["value"])
+        thresholds = {k: float(v["value"]) for k, v in meta["thresholds"].items()}
     except Exception as e:  # unpickling can fail in many ways; all of them mean "do not start"
         raise ModelLoadError(f"cannot load model artifact {path}: {type(e).__name__}: {e}") from e
-    if meta.get("features") != features.MODEL_FEATURES:
-        raise ModelLoadError(
-            f"artifact was trained on features {meta.get('features')} but the code now defines "
-            f"{features.MODEL_FEATURES}; retrain with `make train`")
+    expected = {"features": features.ALL_FEATURES, "state_fields": features.STATE_FIELDS,
+                "min_history": features.MIN_HISTORY}
+    for key, want in expected.items():
+        if meta.get(key) != want:
+            raise ModelLoadError(f"artifact was trained with {key}={meta.get(key)} but the code now defines "
+                                 f"{want}; retrain with `make train`")
+    if set(thresholds) != {"normal", "pooled"}:
+        raise ModelLoadError(f"artifact thresholds {sorted(thresholds)} do not match the routes")
     if meta.get("sklearn_version") != sklearn.__version__:
         log.warning("artifact trained with scikit-learn %s, running %s", meta.get("sklearn_version"),
                     sklearn.__version__)
-    try:  # end-to-end smoke test on a synthetic row
-        p = float(model.predict_proba(pd.DataFrame([_smoke_row()]))[0, 1])
-        if not 0.0 <= p <= 1.0:
-            raise ValueError(f"smoke score out of range: {p}")
+    try:  # end-to-end smoke test: enough rows of one account to leave cold start, every sub-model called
+        smoke = features.featurize(pd.DataFrame([_smoke_row()] * (features.MIN_HISTORY + 2)), features.new_state())
+        _, scores = model.predict(smoke)
+        direct = [model.pooled.predict_proba(smoke[model.pooled_cols])[:, 1],
+                  model.normal.predict_proba(smoke[model.normal_cols])[:, 1], scores]
+        warm = smoke[features.PROFILE_FEATURES].dropna()
+        direct.append(model.router.predict_proba(warm)[:, 1])
+        if len(warm) == 0 or not all(np.isfinite(d).all() and ((d >= 0) & (d <= 1)).all() for d in direct):
+            raise ValueError("smoke scores missing or out of range")
     except Exception as e:
         raise ModelLoadError(f"model failed its smoke test: {type(e).__name__}: {e}") from e
-    return model, meta, threshold
+    return model, meta, thresholds
 
 
 def _check_header(path: Path) -> None:
@@ -151,8 +168,9 @@ def _structural_problem(row: dict) -> str | None:
     return None
 
 
-def _predict(model, rows: list[dict]) -> np.ndarray:
-    return model.predict_proba(pd.DataFrame(rows))[:, 1]
+def _predict(model, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Stateless and retryable: featurized rows -> (route, score)."""
+    return model.predict(X)
 
 
 def _take_batch(q: queue.Queue, producer: threading.Thread, batch_size: int, wait_s: float):
@@ -182,7 +200,7 @@ def _dead(out, stats: dict, line: int, reason: str, raw) -> None:
     out.write(json.dumps({"line": line, "reason": reason, "raw": raw}, default=str) + "\n")
 
 
-def score_loop(q, producer, model, threshold, scored_out, dead_out, stats, batch_size, wait_s) -> None:
+def score_loop(q, producer, model, thresholds, state, scored_out, dead_out, stats, batch_size, wait_s) -> None:
     done = False
     while not done:
         items, done = _take_batch(q, producer, batch_size, wait_s)
@@ -205,32 +223,42 @@ def score_loop(q, producer, model, threshold, scored_out, dead_out, stats, batch
             continue
 
         t0 = time.perf_counter()
+        try:  # advances `state` for every record in the batch, in arrival order, exactly once
+            X = features.featurize(pd.DataFrame([r for _, r, _, _ in ready]), state)
+        except Exception as e:
+            for line, row, _, _ in ready:
+                _dead(dead_out, stats, line, f"featurize_error: {type(e).__name__}: {e}", row)
+            continue
         try:
-            probs = list(_predict(model, [r for _, r, _, _ in ready]))
+            routes, scores = _predict(model, X)
+            results = list(zip(routes, scores))
         except Exception as e:
             log.warning("batch of %d failed (%s: %s); retrying record by record", len(ready),
                         type(e).__name__, e)
-            probs = []
-            for line, row, _, _ in ready:
+            results = []
+            for i in range(len(ready)):
                 try:
-                    probs.append(float(_predict(model, [row])[0]))
+                    r1, s1 = _predict(model, X.iloc[[i]])
+                    results.append((r1[0], s1[0]))
                 except Exception as e1:
-                    probs.append(e1)
+                    results.append(e1)
         per_record_ms = (time.perf_counter() - t0) * 1000 / len(ready)
 
-        for (line, row, issues, t_enq), p in zip(ready, probs):
+        for (line, row, issues, t_enq), res in zip(ready, results):
+            p = res
             if isinstance(p, Exception):
                 _dead(dead_out, stats, line, f"scoring_error: {type(p).__name__}: {p}", row)
                 continue
-            p = float(p)
+            route, p = p[0], float(p[1])
             if not math.isfinite(p):
                 _dead(dead_out, stats, line, "non_finite_score", row)
                 continue
             degraded = any(i in features.MODEL_INPUT_FIELDS for i in issues)
-            alert = p >= threshold
+            alert = p >= thresholds["normal" if route == "normal" else "pooled"]
             scored_out.write(json.dumps({
                 "session_id": row["session_id"], "event_ts": row["event_ts"], "risk_score": round(p, 6),
-                "alert": alert, "degraded": degraded, "issues": issues}) + "\n")
+                "route": route, "alert": alert, "degraded": degraded, "issues": issues}) + "\n")
+            stats["routes"][route] = stats["routes"].get(route, 0) + 1
             stats["scored"] += 1
             stats["degraded"] += degraded
             stats["alerts"] += alert
@@ -262,13 +290,14 @@ def run(stream_csv=None, model_path=None, scored_out=None, dead_letter_out=None,
     batch_size = batch_size or config.BATCH_SIZE
     batch_wait_s = config.BATCH_WAIT_S if batch_wait_s is None else batch_wait_s
 
-    model, meta, threshold = load_model(model_path)  # fail fast, before touching any output
+    model, meta, thresholds = load_model(model_path)  # fail fast, before touching any output
     _check_header(stream_csv)
-    log.info("model loaded (trained %s, threshold %.4f); replaying %s", meta.get("trained_at"), threshold,
+    log.info("model loaded (trained %s, thresholds %s); replaying %s", meta.get("trained_at"), thresholds,
              stream_csv)
 
     stats = {"read": 0, "scored": 0, "degraded": 0, "alerts": 0, "dead_lettered": 0, "max_queue_depth": 0,
-             "producer_blocked_s": 0.0, "queue_wait_ms": [], "score_ms": [], "interrupted": False}
+             "producer_blocked_s": 0.0, "queue_wait_ms": [], "score_ms": [], "interrupted": False, "routes": {}}
+    state = features.new_state()
     stop = threading.Event()
     q: queue.Queue = queue.Queue(maxsize=queue_size)
     scored_out.parent.mkdir(parents=True, exist_ok=True)
@@ -278,7 +307,7 @@ def run(stream_csv=None, model_path=None, scored_out=None, dead_letter_out=None,
     with open(scored_out, "w", encoding="utf-8") as s_out, open(dead_letter_out, "w", encoding="utf-8") as d_out:
         producer.start()
         try:
-            score_loop(q, producer, model, threshold, s_out, d_out, stats, batch_size, batch_wait_s)
+            score_loop(q, producer, model, thresholds, state, s_out, d_out, stats, batch_size, batch_wait_s)
         except KeyboardInterrupt:
             stats["interrupted"] = True
             log.warning("interrupted; writing summary")
@@ -287,7 +316,8 @@ def run(stream_csv=None, model_path=None, scored_out=None, dead_letter_out=None,
             producer.join(timeout=5)
     elapsed = time.monotonic() - started
     summary = {k: stats[k] for k in ("read", "scored", "degraded", "alerts", "dead_lettered", "max_queue_depth",
-                                      "interrupted")}
+                                      "interrupted", "routes")}
+    summary["accounts_tracked"] = len(state)
     summary.update(
         elapsed_s=round(elapsed, 2), throughput_per_s=round(stats["scored"] / elapsed, 1) if elapsed else 0.0,
         score_ms_p50=round(_pct(stats["score_ms"], 50), 3), score_ms_p95=round(_pct(stats["score_ms"], 95), 3),
@@ -302,6 +332,7 @@ def format_summary(s: dict) -> str:
     return (
         f"read={s['read']} scored={s['scored']} degraded={s['degraded']} alerts={s['alerts']} "
         f"dead_lettered={s['dead_lettered']}{' (INTERRUPTED)' if s['interrupted'] else ''}\n"
+        f"routes={s['routes']} accounts_tracked={s['accounts_tracked']}\n"
         f"elapsed={s['elapsed_s']}s throughput={s['throughput_per_s']}/s\n"
         f"scoring ms/record p50={s['score_ms_p50']} p95={s['score_ms_p95']} | "
         f"queue wait ms p50={s['queue_wait_ms_p50']} p95={s['queue_wait_ms_p95']}\n"
