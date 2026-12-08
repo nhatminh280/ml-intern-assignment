@@ -149,10 +149,28 @@ At the frozen thresholds, out-of-fold (`analysis/03_threshold_check.py`):
 | bad_profile | 5% | 74% | 0.95 | 0.98 |
 | cold_start | 5% | 4.7% | 0.75 | 0.79 |
 
+### Robustness checks on splits the model was not chosen with (`analysis/06_robustness.py`)
+
+The grouped CV above is what I used to pick v2, so I re-tested v1 vs v2 on two other partitions:
+
+- **Time split** (fit on the earliest 50/60/70% of sessions, test on the rest, normal accounts only; thresholds
+  re-derived from CV inside the early part only). v2 stays ahead: AP 0.22-0.27 vs v1 0.08-0.09, precision at
+  recall 30% 0.23 vs 0.04-0.07, recall in the top 2% 0.56-0.59 vs 0.18-0.26. With the early-part thresholds the
+  late normal-account alerts have precision 0.24-0.29 and recall 0.17-0.27 (somewhat lower recall than in CV).
+- **Leave-one-bad-account-out** (6 folds, each hides one bad account entirely). The router sent 94-96% of the
+  hidden account's sessions to the bad-account model, none to the normal model (the rest are its first 5
+  sessions: cold start), and the share of its positives caught at the frozen threshold is 0.91-1.00 (v1: 0.83-0.99).
+  On the normal accounts under this partition: AP 0.167 vs 0.117, precision at recall 30% 0.216 vs 0.081.
+
+Limits: these use the same 63 normal-account positives (24-36 of them in each late window), so they show
+the gain is not an artefact of one fold layout, not that it is independent evidence; and the leave-one-out
+thresholds were chosen using all accounts, so that recall is mildly optimistic.
+
 ### What I expect on new data
 
 - Sessions of accounts that behave like the 6 known bad accounts: very good (precision/recall ≈ 0.9+).
-  But "6 accounts" is the whole evidence for that; a *new kind* of bad account may be missed.
+  Hiding each of the 6 in turn, the model still caught 91-100% of its positives, so it generalises across
+  *these* accounts; but "6 accounts" is the whole evidence, and a *new kind* of bad account may be missed.
 - Sessions of normal accounts: a **weak but real** ranking - average precision roughly **0.12-0.20**
   (prevalence 0.4%, i.e. about 30-40x better than random), and at the frozen threshold precision roughly
   **0.15-0.3** with recall **0.2-0.4**. Treat the alerts there as "worth a look", not as verdicts.
@@ -259,7 +277,7 @@ people who will work the alerts (they are max-F1 here, an alert *budget* is prob
 ```
 src/gcapp_risk/   features.py (parsers + featurize)  account_state.py  scoring.py (router + models)
                   train.py (CV, thresholds, artifact)  pipeline.py (stream)  config.py
-analysis/         01 audit · 02 evaluation design · 03 threshold check · 04 account-baseline research · 05 v2 gate
+analysis/         01 audit · 02 evaluation design · 03 threshold check · 04 account-baseline research · 05 v2 gate · 06 robustness
 tests/            parsers, train/serve skew, account state, pipeline failure modes
 models/           model.joblib (committed artifact), model_meta.json
 data/ outputs/    inputs / generated outputs
