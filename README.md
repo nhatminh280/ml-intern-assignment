@@ -191,6 +191,8 @@ thresholds were chosen using all accounts, so that recall is mildly optimistic.
 
 ## The pipeline
 
+Mermaid diagrams of the data flow, the path of one record, the account baseline and training: [docs/diagrams.md](docs/diagrams.md) (written in Vietnamese).
+
 ```
 stream_sessions.csv ──> producer thread ──> bounded queue ──> scorer ──> outputs/scored.jsonl
  (csv.DictReader,        (rate limit,        (backpressure)   │   │      session_id, risk_score, route,
