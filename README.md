@@ -10,7 +10,7 @@ and internet access to install the pinned dependencies. Nothing else - no Docker
 Everything is automated; there are no manual steps.
 
 ```bash
-git clone <repo-url> && cd <repo>
+git clone https://github.com/nhatminh280/ml-intern-assignment.git && cd ml-intern-assignment
 make setup      # creates .venv, installs requirements.txt (pinned versions)
 make test       # optional: 33 tests, ~6 s
 make run        # replays the stream through the pipeline (~1 s)
